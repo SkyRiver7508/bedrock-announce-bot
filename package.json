@@ -1,0 +1,17 @@
+{
+  "dependencies": {
+    "bedrock-protocol": "^3.62.0"
+  },
+  "description": "동의한 Xbox 친구 월드에 봇 계정으로 접속해 안내 채팅만 보내는 서비스",
+  "engines": {
+    "node": ">=24"
+  },
+  "main": "src/index.js",
+  "name": "bedrock-announce-bot",
+  "private": true,
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  },
+  "version": "1.1.0"
+}
