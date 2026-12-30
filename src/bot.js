@@ -42,6 +42,17 @@ function validateMessage (message) {
 class BotService {
   constructor (options = {}) {
     this.createClient = options.createClient || ((clientOptions) => require('bedrock-protocol').createClient(clientOptions))
+    // Xbox 세션 조회는 15초 deadline 안에 인증까지 포함하므로, device-code 로그인을
+    // 먼저 끝낸 authflow를 클라이언트에 넘겨야 첫 로그인이 시간 초과로 죽지 않는다.
+    this.createAuthflow = options.createAuthflow || (options.createClient ? null : (onMsaCode) => {
+      const { Authflow, Titles } = require('prismarine-auth')
+      return new Authflow(this.username, this.profilesFolder, {
+        authTitle: Titles.MinecraftNintendoSwitch,
+        deviceType: 'Nintendo',
+        flow: 'live'
+      }, onMsaCode)
+    })
+    this.joinGeneration = 0
     this.username = options.username || 'AnnounceBot'
     this.profilesFolder = options.profilesFolder
     this.prefix = options.prefix ?? '[안내]'
@@ -52,7 +63,7 @@ class BotService {
     // 전송 후 퇴장 전 짧은 대기. 인증 대기가 끝나면 요청은 401로 반환하되
     // 로그인 시도 자체는 살려 두어, 사용자가 로그인을 마친 뒤 다시 누르면 이어서 전송한다.
     this.onceTimeoutMs = options.onceTimeoutMs ?? 60_000
-    this.authWaitMs = options.authWaitMs ?? 20_000
+    this.authWaitMs = options.authWaitMs ?? 40_000
     this.leaveDelayMs = options.leaveDelayMs ?? 750
     this.onceOwned = false
     this.onceInProgress = false
@@ -91,51 +102,83 @@ class BotService {
     this.lastErrorCode = undefined
     this.intentionalLeave = false
     this.state = 'authenticating'
+    const generation = ++this.joinGeneration
 
-    let client
-    try {
-      client = this.createClient({
-        username: this.username,
-        profilesFolder: this.profilesFolder,
-        offline: false,
-        raknetBackend: 'jsp-raknet',
-        conLog: null,
-        world: {
-          pickSession: async (sessions) => {
-            this.state = 'joining'
-            this.auth = undefined
-            const session = pickFriendSession(sessions, friendName)
-            if (!session) {
-              const message = `친구 월드 세션을 찾지 못했습니다: ${friendName}. 친구가 월드를 열고 봇 계정과 Xbox 친구이며 참여가 열려 있는지 확인해주세요.`
-              this.state = 'error'
-              this.error = message
-              this.lastErrorCode = 'session_not_found'
-              throw new Error(message)
-            }
-            return session
-          }
-        },
-        onMsaCode: (data) => {
-          this.state = 'authenticating'
-          this.auth = {
-            verificationUri: data?.verification_uri || data?.verificationUri,
-            userCode: data?.user_code || data?.userCode,
-            message: data?.message
-          }
-          // Remove undefined fields for a clean health response.
-          for (const key of Object.keys(this.auth)) {
-            if (this.auth[key] === undefined) delete this.auth[key]
-          }
-        }
-      })
-    } catch (error) {
-      this.state = 'error'
-      this.error = cleanError(error)
-      throw new BotError(this.error, 502, 'join_failed')
+    const onMsaCode = (data) => {
+      if (generation !== this.joinGeneration) return
+      this.state = 'authenticating'
+      this.auth = {
+        verificationUri: data?.verification_uri || data?.verificationUri,
+        userCode: data?.user_code || data?.userCode,
+        message: data?.message
+      }
+      for (const key of Object.keys(this.auth)) {
+        if (this.auth[key] === undefined) delete this.auth[key]
+      }
+      console.log('[bot] Microsoft device-code login required')
     }
 
-    this.client = client
-    this.bindClient(client)
+    const startClient = (authflow) => {
+      if (generation !== this.joinGeneration) return
+      let client
+      try {
+        client = this.createClient({
+          username: this.username,
+          profilesFolder: this.profilesFolder,
+          offline: false,
+          raknetBackend: 'jsp-raknet',
+          conLog: null,
+          ...(authflow ? { authflow } : {}),
+          world: {
+            pickSession: async (sessions) => {
+              this.state = 'joining'
+              this.auth = undefined
+              console.log(`[bot] ${sessions.length} session(s) available, picking friend world`)
+              const session = pickFriendSession(sessions, friendName)
+              if (!session) {
+                const message = `친구 월드 세션을 찾지 못했습니다: ${friendName}. 친구가 월드를 열고 봇 계정과 Xbox 친구이며 참여가 열려 있는지 확인해주세요.`
+                this.state = 'error'
+                this.error = message
+                this.lastErrorCode = 'session_not_found'
+                throw new Error(message)
+              }
+              return session
+            }
+          },
+          onMsaCode
+        })
+      } catch (error) {
+        this.state = 'error'
+        this.error = cleanError(error)
+        console.error('[bot] createClient failed:', this.error)
+        return
+      }
+      this.client = client
+      this.bindClient(client)
+    }
+
+    if (this.createAuthflow) {
+      ;(async () => {
+        try {
+          const authflow = this.createAuthflow(onMsaCode)
+          await authflow.getXboxToken()
+          console.log('[bot] Xbox token ready, starting client')
+          this.auth = undefined
+          startClient(authflow)
+        } catch (error) {
+          if (generation !== this.joinGeneration) return
+          this.state = 'error'
+          this.error = cleanError(error)
+          this.lastErrorCode = 'auth_failed'
+          this.auth = undefined
+          console.error('[bot] pre-auth failed:', this.error)
+        }
+      })()
+      return this.health()
+    }
+
+    startClient(null)
+    if (this.state === 'error') throw new BotError(this.error, 502, 'join_failed')
     return this.health()
   }
 
@@ -167,6 +210,7 @@ class BotService {
       if (this.intentionalLeave) return
       this.state = 'error'
       this.error = cleanError(error)
+      console.error('[bot] client error:', this.error)
       if (!this.lastErrorCode) this.lastErrorCode = 'join_failed'
       this.auth = undefined
     })
@@ -186,6 +230,7 @@ class BotService {
   }
 
   leave () {
+    this.joinGeneration++
     this.onceOwned = false
     const client = this.client
     this.intentionalLeave = true
