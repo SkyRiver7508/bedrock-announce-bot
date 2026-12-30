@@ -1,6 +1,6 @@
 'use strict'
 
-const { pickFriendSession } = require('./session')
+const { pickFriendSession, candidateHostNames } = require('./session')
 
 const ACTIVE_STATES = new Set(['authenticating', 'joining', 'connected'])
 const CONTROL_RE = /[\u0000-\u001f\u007f]/
@@ -134,6 +134,13 @@ class BotService {
               this.state = 'joining'
               this.auth = undefined
               console.log(`[bot] ${sessions.length} session(s) available, picking friend world`)
+              for (const s of sessions) {
+                const props = s?.customProperties || {}
+                console.log('[bot] session hosts=', JSON.stringify(candidateHostNames(s)),
+                  'customKeys=', JSON.stringify(Object.keys(props)),
+                  'hostName=', props.hostName, 'worldName=', props.worldName,
+                  'relatedKeys=', JSON.stringify(Object.keys(s?.relatedInfo || {})))
+              }
               const session = pickFriendSession(sessions, friendName)
               if (!session) {
                 const message = `친구 월드 세션을 찾지 못했습니다: ${friendName}. 친구가 월드를 열고 봇 계정과 Xbox 친구이며 참여가 열려 있는지 확인해주세요.`
